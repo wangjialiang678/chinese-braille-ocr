@@ -1,337 +1,203 @@
 # AngelinaReader 集成指南
 
-本文档说明如何完成 AngelinaReader 的集成，使 `BrailleDetector` 能够使用真实的 RetinaNet 模型。
+本文档说明如何完成 AngelinaReader 的集成，使 `BrailleDetector` 能够使用真实的 RetinaNet 模型进行盲文检测。
 
-## 前置步骤
+## 集成状态
 
-### 1. 克隆 AngelinaReader 仓库
+| 项目 | 状态 | 说明 |
+|------|------|------|
+| 仓库克隆 | ✅ 完成 | `external/AngelinaReader/` |
+| 代码适配 | ✅ 完成 | `detector.py` 已封装 `BrailleInference` |
+| 依赖安装 | ✅ 完成 | torch, ovotools, albumentations 等 |
+| 导入链路 | ✅ 通过 | `BrailleInference` 可正常导入 |
+| 模型权重 | ❌ 不可用 | 官方下载链接已失效 (404) |
 
-```bash
-cd /Users/michael/projects/无障碍设计/braille-ocr
-git clone https://github.com/IlyaOvodov/AngelinaReader.git external/AngelinaReader
-```
+## 快速检查
 
-### 2. 探索代码结构
-
-```bash
-# 查看目录结构
-ls -la external/AngelinaReader/
-
-# 查看 README（了解使用方法）
-cat external/AngelinaReader/README.md
-
-# 查找 Python 文件
-find external/AngelinaReader/ -name "*.py" | head -20
-
-# 搜索关键词定位推理代码
-grep -r "class.*RetinaNet" external/AngelinaReader/ --include="*.py"
-grep -r "def.*detect" external/AngelinaReader/ --include="*.py"
-grep -r "inference" external/AngelinaReader/ --include="*.py"
-```
-
-### 3. 查找预训练权重
-
-查看 README 或 releases 页面，找到预训练权重的下载链接：
+运行状态检查脚本：
 
 ```bash
-# 查看 README 中的权重链接
-cat external/AngelinaReader/README.md | grep -i "weight\|model\|download"
-
-# 或访问 GitHub releases
-# https://github.com/IlyaOvodov/AngelinaReader/releases
+cd braille-ocr
+python -m braille_ocr.detector
 ```
 
-## 集成步骤
+## 安装步骤
 
-### 步骤 1: 安装依赖
+### 1. 克隆 AngelinaReader（已完成）
 
 ```bash
-cd external/AngelinaReader
-
-# 如果有 requirements.txt
-pip install -r requirements.txt
-
-# 或根据 README 指示安装
+cd braille-ocr
+git clone --recursive https://github.com/IlyaOvodov/AngelinaReader.git external/AngelinaReader
 ```
 
-### 步骤 2: 下载预训练权重
+### 2. 安装依赖
 
 ```bash
-# 根据 README 中的指示下载权重
-# 例如：
-wget <权重URL> -O weights/retinanet.pth
+# PyTorch (根据你的 CUDA 版本选择)
+pip install torch torchvision
 
-# 或使用提供的脚本
-python scripts/download_weights.py
+# 其他依赖
+pip install pillow albumentations==0.4.5
+
+# OvoTools (AngelinaReader 自定义工具库)
+pip install git+https://github.com/IlyaOvodov/OvoTools.git@asi
+
+# liblouis (可选，用于 Grade 2 英文盲文，中文盲文不需要)
+# macOS: brew install liblouis && pip install louis
+# Ubuntu: sudo apt-get install liblouis-dev python3-louis
 ```
 
-### 步骤 3: 测试 AngelinaReader
+### 3. 获取模型权重
 
-在修改我们的代码前，先确认 AngelinaReader 能正常运行：
+**⚠️ 官方下载链接已失效。**
 
+原始命令（目前返回 404）：
 ```bash
-cd external/AngelinaReader
-
-# 运行示例（如果有）
-python examples/detect_braille.py --image test.jpg
-
-# 或进入 Python REPL 测试
-python
->>> # 导入模块并测试
+wget -O external/AngelinaReader/weights/model.t7 http://ovdv.ru/files/retina_chars_eced60.clr.008
 ```
 
-### 步骤 4: 定位推理接口
+参见 [GitHub Issue #54](https://github.com/IlyaOvodov/AngelinaReader/issues/54)，作者确认"模型暂时不可下载"。
 
-找到 AngelinaReader 的推理入口，需要确认：
+**获取途径建议**：
+1. 关注 AngelinaReader 仓库，等待作者恢复下载链接
+2. 直接联系作者 (IlyaOvodov) 请求权重文件
+3. 使用 AngelinaReader 的训练代码自行训练（需要标注数据）
+4. 探索其他开源盲文检测模型作为替代
 
-1. **模型加载方式**
-   - 模型类名（如 `RetinaNet`）
-   - 模型加载函数（如 `load_model()`）
-   - 权重文件路径
+权重文件应放置在：
+```
+external/AngelinaReader/weights/model.t7
+```
 
-2. **推理接口**
-   - 推理函数名（如 `detect(image)`）
-   - 输入格式（图像尺寸、通道顺序、归一化）
-   - 输出格式（检测框、类别、置信度）
+文件大小应为几十 MB。如果小于 10KB，说明下载异常。
 
-3. **预处理和后处理**
-   - 图像预处理流程
-   - NMS 参数
-   - 坐标映射
-
-### 步骤 5: 修改 `detector.py`
-
-根据 AngelinaReader 的实际接口，修改 `braille_ocr/detector.py` 中的 TODO 部分。
-
-#### 5.1 添加导入
+### 4. 验证集成
 
 ```python
-# 在 detector.py 开头添加
-import sys
-from pathlib import Path
+from braille_ocr.detector import BrailleDetector, check_model_status
 
-ANGELINA_ROOT = Path(__file__).parent.parent / "external" / "AngelinaReader"
-sys.path.insert(0, str(ANGELINA_ROOT))
+# 检查状态
+status = check_model_status()
+print(status)  # ready=True 表示一切就绪
 
-# 导入 AngelinaReader 的模块（根据实际结构调整）
-from angelina_reader.model import RetinaNet  # 示例
-from angelina_reader.inference import detect_braille  # 示例
+# 创建检测器
+detector = BrailleDetector()
+
+# 运行检测
+import cv2
+image = cv2.imread("path/to/braille_image.jpg")
+detections = detector.detect(image)
+for d in detections:
+    print(f"Cell {d['label']}: bbox={d['bbox']}, conf={d['confidence']:.2f}")
 ```
 
-#### 5.2 实现 `_load_model()`
+## 架构说明
 
-```python
-def _load_model(self):
-    """加载 RetinaNet 模型"""
-    import torch
+### 代码结构
 
-    # 实例化模型
-    model = RetinaNet(num_classes=64)
-
-    # 加载权重
-    checkpoint = torch.load(self.model_path, map_location=self.device)
-    model.load_state_dict(checkpoint)
-
-    # 设置为评估模式
-    model.eval()
-
-    # 移动到设备
-    model.to(self.device)
-
-    return model
+```
+braille_ocr/
+├── detector.py              ← 我们的适配层
+│   ├── BrailleDetector      ← 封装 AngelinaReader
+│   ├── DummyDetector         ← 测试用模拟检测器
+│   ├── check_model_status()  ← 状态检查
+│   └── _setup_angelina_path()← 路径和 shim 设置
+│
+external/AngelinaReader/
+├── model/
+│   └── infer_retinanet.py   ← BrailleInference 类（核心推理）
+├── braille_utils/
+│   ├── postprocess.py        ← 后处理（行分组、对齐）
+│   └── label_tools.py        ← 标签工具（0-63 ↔ Unicode）
+├── data_utils/data.py        ← 图像预处理器
+├── pytorch_retinanet/        ← RetinaNet 实现（git 子模块）
+└── weights/
+    ├── param.txt              ← 模型超参数
+    └── model.t7               ← 模型权重（需手动下载）
 ```
 
-#### 5.3 实现 `_preprocess()`
+### 数据流
 
-```python
-def _preprocess(self, image: np.ndarray):
-    """图像预处理"""
-    import torch
-
-    # 根据 AngelinaReader 的预处理流程调整
-    # 示例：
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    resized = cv2.resize(gray, (800, 600))  # 根据模型输入尺寸调整
-    normalized = resized / 255.0
-
-    tensor = torch.from_numpy(normalized).unsqueeze(0).unsqueeze(0).float()
-    return tensor.to(self.device)
+```
+OpenCV 图像 (BGR)
+    ↓ detector.detect()
+PIL Image (RGB)
+    ↓ BrailleInference.run()
+RetinaNet 推理 → boxes, labels, scores
+    ↓ _convert_results()
+标准格式: [{'bbox', 'label', 'confidence', 'center'}, ...]
+    ↓ pipeline._recover_grid()
+按行排列的 cell 序列: [[cell_val, ...], ...]
+    ↓ decoder.decode()
+拼音文本
+    ↓ converter.convert()
+汉字文本
 ```
 
-#### 5.4 实现 `detect()`
+### AngelinaReader 推理参数
 
-```python
-def detect(self, image: np.ndarray) -> List[Dict]:
-    """检测盲文 cell"""
-    import torch
+| 参数 | 我们的设置 | 说明 |
+|------|-----------|------|
+| `lang` | `"RU"` | 检测阶段语言无关，只影响后处理文本 |
+| `find_orientation` | `False` | 我们已在预处理中处理方向 |
+| `process_2_sides` | `False`/`True` | 单面/双面检测 |
+| `align_results` | `True` | 启用对齐矫正 |
+| `draw_refined` | `DRAW_NONE` | 不绘制标注（节省性能） |
+| `inference_width` | `1024` | 推理分辨率（越高越精确但越慢） |
 
-    # 预处理
-    input_tensor = self._preprocess(image)
+### 双面检测
 
-    # 推理
-    with torch.no_grad():
-        outputs = self.model(input_tensor)
+AngelinaReader 原生支持双面盲文检测：
+- 正面：直接推理
+- 背面：`-image + 水平翻转` 后推理（与我们之前实现的 flip trick 相同）
 
-    # 后处理
-    results = self._postprocess(outputs, image.shape)
-
-    return results
-```
-
-#### 5.5 实现 `_postprocess()`
-
-```python
-def _postprocess(self, outputs, original_shape) -> List[Dict]:
-    """后处理"""
-    # 根据 AngelinaReader 的输出格式解析
-    # outputs 可能是一个包含 boxes, scores, labels 的字典或元组
-
-    boxes = outputs['boxes']  # 示例
-    scores = outputs['scores']
-    labels = outputs['labels']
-
-    results = []
-    for box, score, label in zip(boxes, scores, labels):
-        x1, y1, x2, y2 = box
-        cx = (x1 + x2) / 2
-        cy = (y1 + y2) / 2
-
-        results.append({
-            'bbox': [float(x1), float(y1), float(x2), float(y2)],
-            'label': int(label),
-            'confidence': float(score),
-            'center': (float(cx), float(cy))
-        })
-
-    return results
-```
-
-### 步骤 6: 集成栅格恢复（可选）
-
-如果 AngelinaReader 有栅格恢复算法，可以在 `grid_recovery.py` 中集成：
-
-```python
-# 在 grid_recovery.py 中
-from external.AngelinaReader.grid import recover_grid  # 示例
-
-class AngelinaGridRecovery(GridRecovery):
-    def recover(self, detections):
-        # 转换格式并调用 AngelinaReader 的实现
-        angelina_format = self._convert_to_angelina_format(detections)
-        grid = recover_grid(angelina_format)
-        return self._convert_from_angelina_format(grid)
-```
-
-### 步骤 7: 运行测试
-
-```bash
-cd /Users/michael/projects/无障碍设计/braille-ocr
-
-# 运行测试
-python tests/test_detector.py
-
-# 或直接测试 detector
-python braille_ocr/detector.py
-```
+通过 `process_2_sides=True` 参数，一次调用同时获取正反面结果。
 
 ## 常见问题
 
-### Q1: ImportError - 找不到 AngelinaReader 模块
+### louis (liblouis) 导入失败
 
-**问题**：`ModuleNotFoundError: No module named 'angelina_reader'`
+AngelinaReader 的 `postprocess.py` 强制导入 `louis`。我们的 `detector.py` 已内置 shim 模块来解决此问题。如果你需要完整的 liblouis 功能：
 
-**解决**：
-1. 确认 `sys.path.insert()` 的路径正确
-2. 检查 AngelinaReader 的包结构，可能需要调整导入路径
-3. 如果 AngelinaReader 没有正式的包结构，可能需要直接导入 `.py` 文件：
+```bash
+# macOS
+brew install liblouis
 
-```python
-import importlib.util
-spec = importlib.util.spec_from_file_location(
-    "retinanet",
-    str(ANGELINA_ROOT / "model" / "retinanet.py")
-)
-retinanet_module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(retinanet_module)
-RetinaNet = retinanet_module.RetinaNet
+# 确保 Python 能找到 louis
+# louis Python 绑定随 liblouis 一起安装
 ```
 
-### Q2: 模型输出格式不确定
+### NumPy 版本冲突
 
-**解决**：
-1. 在 AngelinaReader 中添加打印语句查看输出
-2. 在 Python REPL 中交互式测试：
+AngelinaReader 需要 NumPy < 2.0（因为 albumentations 0.4.5 的 imgaug 依赖使用了已移除的 API）：
 
-```python
-from angelina_reader import detect
-import cv2
-
-image = cv2.imread("test.jpg")
-outputs = detect(image)
-print(type(outputs))
-print(outputs.keys() if isinstance(outputs, dict) else outputs)
+```bash
+pip install "numpy<2"
 ```
 
-### Q3: 权重文件找不到或损坏
+### 无 GPU (CUDA)
 
-**解决**：
-1. 检查权重文件是否完整下载：`ls -lh weights/`
-2. 验证文件哈希（如果 README 提供）
-3. 尝试重新下载
+`BrailleDetector` 自动检测 CUDA 可用性。如果没有 GPU，自动使用 CPU：
 
-### Q4: GPU/CPU 兼容性问题
+```python
+detector = BrailleDetector(device="cpu")  # 强制 CPU
+detector = BrailleDetector(device="auto") # 自动选择（默认）
+```
 
-**解决**：
-1. 确保使用 `map_location` 参数加载权重：
-   ```python
-   torch.load(path, map_location=self.device)
-   ```
-2. 在 CPU 上测试：
-   ```python
-   detector = BrailleDetector(device='cpu')
-   ```
-
-## 验证清单
-
-集成完成后，确认以下功能正常：
-
-- [ ] 模型能成功加载（不报错）
-- [ ] 能对白纸图像运行推理（即使没有检测结果）
-- [ ] 对包含盲文的图像能检测到 cell
-- [ ] 检测结果格式正确（包含 bbox, label, confidence, center）
-- [ ] 置信度在合理范围内（0.0-1.0）
-- [ ] 坐标在图像范围内
-- [ ] 双面检测功能正常
-- [ ] 栅格恢复功能正常
-
-## 下一步
-
-集成完成后，可以：
-
-1. 在真实盲文图像上测试
-2. 调整置信度阈值
-3. 优化预处理和后处理
-4. 准备中文盲文数据集进行微调（如果需要）
+CPU 推理会较慢，但功能完全一致。
 
 ## 备选方案
 
-如果 AngelinaReader 集成困难，可以考虑：
+如果无法获取 AngelinaReader 权重，可考虑：
 
-1. **使用其他盲文检测模型**：
-   - YOLO 系列（YOLOv8/v9）
-   - Faster R-CNN
-   - 从零训练
+1. **自行训练 AngelinaReader**
+   - 使用 [AngelinaDataset](https://github.com/IlyaOvodov/AngelinaDataset) 进行训练
+   - 参考 `external/AngelinaReader/model/train.py`
 
-2. **简化集成**：
-   - 只提取 RetinaNet 的权重
-   - 用标准的 `torchvision.models.detection.retinanet_resnet50_fpn` 架构
-   - 手动迁移权重
+2. **其他盲文检测模型**
+   - YOLO 系列 (YOLOv8/v9) 训练自定义盲文检测
+   - 使用 `torchvision.models.detection` 中的 RetinaNet/FCOS
 
-3. **使用 API 服务**：
-   - 如果 AngelinaReader 提供在线 API，直接调用
-
----
-
-**需要帮助？**
-- 查看 AngelinaReader 的 Issues: https://github.com/IlyaOvodov/AngelinaReader/issues
-- 或在我们的项目中创建 issue
+3. **传统方法**
+   - Hough 圆检测 + 点间距分析
+   - 适合高质量扫描件，不适合拍照场景

@@ -22,10 +22,11 @@
 - [x] **CLI 工具** (`scripts/recognize.py`)
 - [x] **双面盲文分离** - 翻转 trick（亮度反转+水平翻转）
 - [x] **测试套件** - 48 个测试全部通过
+- [x] **AngelinaReader 集成代码** - 完整适配层（见 [INTEGRATION_GUIDE.md](./INTEGRATION_GUIDE.md)）
 
 ### 待完成
 
-- [ ] AngelinaReader 真实模型集成（见 [INTEGRATION_GUIDE.md](./INTEGRATION_GUIDE.md)）
+- [ ] **AngelinaReader 模型权重** - 官方下载链接已失效 (404)，代码已就绪，等待权重文件
 - [ ] liblouis 中文盲文表验证
 - [ ] 真实盲文图片端到端测试
 
@@ -126,7 +127,7 @@ braille-ocr/
 │   ├── preprocess_cli.py       # 预处理命令行
 │   └── generate_synthetic_braille.py
 ├── data/sample_images/
-├── external/AngelinaReader/    # AngelinaReader 源码（需手动克隆）
+├── external/AngelinaReader/    # AngelinaReader 源码（需克隆，见集成指南）
 └── INTEGRATION_GUIDE.md        # AngelinaReader 集成指南
 ```
 

@@ -71,12 +71,12 @@ class BrailleOCRPipeline:
     def _init_detector(self, model_path: Optional[str]):
         """延迟导入检测器，避免 import 时就要求 AngelinaReader"""
         try:
-            from .detector import BrailleDetector
-            detector = BrailleDetector(model_path=model_path)
-            # 验证 detect 方法可用（AngelinaReader 未集成时会 NotImplementedError）
-            detector.detect(np.zeros((10, 10, 3), dtype=np.uint8))
-            self.detector = detector
-        except (ImportError, NotImplementedError) as e:
+            from .detector import BrailleDetector, _check_angelina_available
+            if not _check_angelina_available():
+                raise RuntimeError("AngelinaReader 模型不可用（未克隆或权重缺失）")
+            self.detector = BrailleDetector(model_path=model_path)
+            logger.info("已加载真实检测器 (AngelinaReader)")
+        except Exception as e:
             logger.warning(f"真实检测器不可用: {e}")
             try:
                 from .detector import DummyDetector

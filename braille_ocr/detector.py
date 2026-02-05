@@ -1,84 +1,183 @@
 """
 Braille Detector - 盲文点检测适配层
 
-基于 AngelinaReader 的 RetinaNet 模型，提供标准化的检测接口
+基于 AngelinaReader 的 RetinaNet 模型，提供标准化的检测接口。
+
+AngelinaReader 使用 RetinaNet 进行盲文符号检测，输出 64 类（0-63 的 6-bit 盲文 cell）。
+本模块封装其推理接口，使其与我们的 pipeline 兼容。
 """
 
+import logging
+import os
 import sys
 from pathlib import Path
-from typing import List, Dict, Tuple, Optional
-import numpy as np
+from typing import Dict, List, Optional, Tuple
+
 import cv2
+import numpy as np
 
-# TODO: 添加 AngelinaReader 到 Python path
-# ANGELINA_ROOT = Path(__file__).parent.parent / "external" / "AngelinaReader"
-# sys.path.insert(0, str(ANGELINA_ROOT))
+logger = logging.getLogger(__name__)
 
-# TODO: 导入 AngelinaReader 的推理模块
-# 需要在克隆仓库后确认实际的模块结构
-# from angelina_reader.inference import BrailleInference
-# from angelina_reader.model import RetinaNet
+# AngelinaReader 根目录
+ANGELINA_ROOT = Path(__file__).parent.parent / "external" / "AngelinaReader"
+
+
+def _setup_angelina_path():
+    """将 AngelinaReader 及其依赖添加到 Python path"""
+    angelina_str = str(ANGELINA_ROOT)
+    if angelina_str not in sys.path:
+        sys.path.insert(0, angelina_str)
+    # pytorch_retinanet 是子模块，也需要在 path 中
+    retinanet_path = str(ANGELINA_ROOT / "pytorch_retinanet")
+    if retinanet_path not in sys.path:
+        sys.path.insert(0, retinanet_path)
+
+    # 如果 louis (liblouis) 不可用，安装一个 shim 模块。
+    # AngelinaReader 的 postprocess.py 强制导入 louis，但我们只需要
+    # 检测结果（boxes/labels/scores），不需要 Grade 2 翻译功能。
+    if "louis" not in sys.modules:
+        try:
+            import louis
+        except (ImportError, OSError, TypeError):
+            import types
+            louis_shim = types.ModuleType("louis")
+            louis_shim.version = lambda: "shim-0.0"
+            louis_shim.translateString = lambda *a, **kw: ("", [])
+            louis_shim.translate = lambda *a, **kw: ("", [])
+            sys.modules["louis"] = louis_shim
+            logger.info("louis (liblouis) 不可用，已安装 shim（检测功能不受影响）")
+
+
+def _check_angelina_available() -> bool:
+    """检查 AngelinaReader 及其依赖是否可用"""
+    if not ANGELINA_ROOT.exists():
+        return False
+    weights_file = ANGELINA_ROOT / "weights" / "model.t7"
+    if not weights_file.exists():
+        return False
+    # 检查 weights 是否是真实的模型文件（不是 404 HTML）
+    if weights_file.stat().st_size < 1000:
+        return False
+    return True
 
 
 class BrailleDetector:
     """
     盲文 Cell 检测器
 
-    封装 AngelinaReader 的 RetinaNet 模型，提供统一的检测接口
+    封装 AngelinaReader 的 RetinaNet 模型（BrailleInference），
+    提供统一的检测接口。
+
+    AngelinaReader 的 BrailleInference.run() 返回:
+    - boxes: [[x1,y1,x2,y2], ...] 检测框
+    - labels: [int, ...] 盲文 cell 类别 (0-63)
+    - scores: [float, ...] 置信度
+    - lines: 按行组织的字符对象列表
+    - text: 识别出的文本（按语言解码后）
+    - braille: Unicode 盲文字符串
     """
 
-    def __init__(self, model_path: Optional[str] = None, device: str = "cpu"):
+    def __init__(self, model_path: Optional[str] = None, device: str = "auto",
+                 inference_width: int = 1024, verbose: int = 0):
         """
         初始化检测器
 
         Args:
-            model_path: 预训练权重路径，如果为 None 则使用默认路径
-            device: 推理设备 ("cpu" 或 "cuda")
+            model_path: 预训练权重路径。None 时使用默认路径
+            device: 推理设备。"auto" 自动选择 CUDA/CPU，
+                    也可指定 "cuda:0" 或 "cpu"
+            inference_width: 推理时的图像宽度（AngelinaReader 默认 1024）
+            verbose: 日志详细级别 (0=安静, 1=基本, 2=详细)
         """
-        self.device = device
-        self.model_path = model_path or self._get_default_model_path()
+        _setup_angelina_path()
 
-        # TODO: 加载 AngelinaReader 模型
-        # self.model = self._load_model()
+        self.verbose = verbose
 
-        print(f"[BrailleDetector] Initialized with model: {self.model_path}")
-        print(f"[BrailleDetector] Device: {self.device}")
+        # 确定设备
+        if device == "auto":
+            try:
+                import torch
+                self.device = "cuda:0" if torch.cuda.is_available() else "cpu"
+            except ImportError:
+                self.device = "cpu"
+        else:
+            self.device = device
 
-    def _get_default_model_path(self) -> str:
-        """获取默认模型路径"""
-        # TODO: 确认 AngelinaReader 的默认权重位置
-        default_path = Path(__file__).parent.parent / "external" / "AngelinaReader" / "weights" / "retinanet.pth"
-        return str(default_path)
+        # 确定模型权重路径
+        if model_path:
+            self.model_path = model_path
+        else:
+            self.model_path = str(ANGELINA_ROOT / "weights" / "model.t7")
+
+        self.inference_width = inference_width
+        self._recognizer = None
+
+        # 立即加载模型
+        self._load_model()
 
     def _load_model(self):
         """
-        加载 RetinaNet 模型
+        加载 AngelinaReader 的 BrailleInference 模型
 
-        TODO: 实现模型加载逻辑
-
-        参考 AngelinaReader 的加载方式：
-        1. 实例化模型架构
-        2. 加载预训练权重
-        3. 设置为 eval 模式
-        4. 移动到指定设备
-
-        Returns:
-            加载完成的模型对象
+        需要的文件:
+        - external/AngelinaReader/weights/model.t7 (模型权重)
+        - external/AngelinaReader/weights/param.txt (模型参数)
         """
-        # model = RetinaNet(num_classes=64)  # 64 classes for 6-dot braille
-        # model.load_state_dict(torch.load(self.model_path, map_location=self.device))
-        # model.eval()
-        # model.to(self.device)
-        # return model
+        params_fn = str(ANGELINA_ROOT / "weights" / "param.txt")
+        model_weights_fn = self.model_path
 
-        raise NotImplementedError("需要先集成 AngelinaReader 代码")
+        if not Path(params_fn).exists():
+            raise FileNotFoundError(
+                f"模型参数文件不存在: {params_fn}\n"
+                "请先克隆 AngelinaReader: git clone --recursive "
+                "https://github.com/IlyaOvodov/AngelinaReader.git external/AngelinaReader"
+            )
+
+        if not Path(model_weights_fn).exists():
+            raise FileNotFoundError(
+                f"模型权重文件不存在: {model_weights_fn}\n"
+                "请下载模型权重到 external/AngelinaReader/weights/model.t7\n"
+                "参见 INTEGRATION_GUIDE.md"
+            )
+
+        # 检查权重文件大小（真实模型约几十MB，404页面只有几百字节）
+        weight_size = Path(model_weights_fn).stat().st_size
+        if weight_size < 10000:
+            raise ValueError(
+                f"模型权重文件异常 ({weight_size} bytes)，可能不是有效的模型文件。\n"
+                "请重新下载模型权重。"
+            )
+
+        # 导入并实例化 BrailleInference
+        try:
+            from model.infer_retinanet import BrailleInference
+        except ImportError as e:
+            raise ImportError(
+                f"无法导入 AngelinaReader 模块: {e}\n"
+                "请确保已安装依赖: pip install torch torchvision pillow albumentations\n"
+                "以及 OvoTools: pip install -e git+https://github.com/IlyaOvodov/OvoTools.git@asi#egg=OvoTools"
+            ) from e
+
+        logger.info(f"加载 AngelinaReader 模型: {model_weights_fn}")
+        logger.info(f"设备: {self.device}")
+
+        self._recognizer = BrailleInference(
+            params_fn=params_fn,
+            model_weights_fn=model_weights_fn,
+            create_script=None,  # 不创建 TorchScript
+            verbose=self.verbose,
+            inference_width=self.inference_width,
+            device=self.device,
+        )
+
+        logger.info("AngelinaReader 模型加载完成")
 
     def detect(self, image: np.ndarray) -> List[Dict]:
         """
         检测盲文 cell
 
         Args:
-            image: BGR 格式的 OpenCV 图像 (H, W, 3)
+            image: BGR 格式的 OpenCV 图像 (H, W, 3) 或灰度图 (H, W)
 
         Returns:
             检测结果列表，每个元素包含:
@@ -89,28 +188,43 @@ class BrailleDetector:
                 'center': (cx, cy)           # cell 中心坐标
             }
         """
-        # TODO: 实现检测逻辑
+        if self._recognizer is None:
+            raise RuntimeError("模型未加载")
 
-        # Step 1: 预处理
-        # preprocessed = self._preprocess(image)
+        import PIL.Image
 
-        # Step 2: 模型推理
-        # with torch.no_grad():
-        #     detections = self.model(preprocessed)
+        # OpenCV BGR → PIL RGB
+        if len(image.shape) == 2:
+            pil_image = PIL.Image.fromarray(image)
+        else:
+            rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+            pil_image = PIL.Image.fromarray(rgb)
 
-        # Step 3: 后处理 (NMS, 坐标映射等)
-        # results = self._postprocess(detections, image.shape)
+        # 调用 AngelinaReader 推理
+        # lang 参数不影响检测（检测是语言无关的），只影响后处理的文本解码
+        # 我们只需要 boxes/labels/scores，不需要 text 解码
+        result = self._recognizer.run(
+            pil_image,
+            lang="RU",  # 检测阶段语言无关
+            draw_refined=self._recognizer.DRAW_NONE,
+            find_orientation=False,  # 我们已在预处理中处理方向
+            process_2_sides=False,
+            align_results=True,
+            repeat_on_aligned=True,
+        )
 
-        # return results
+        if result is None:
+            logger.warning("AngelinaReader 返回 None")
+            return []
 
-        raise NotImplementedError("需要先集成 AngelinaReader 代码")
+        return self._convert_results(result)
 
     def detect_double_sided(self, image: np.ndarray) -> Tuple[List[Dict], List[Dict]]:
         """
-        检测双面盲文（正面 + 背面翻转trick）
+        检测双面盲文（正面 + 背面）
 
-        双面盲文纸张的背面文字是正面的镜像 + 亮度反转。
-        通过对图像应用相反的变换，可以用同一个模型检测两面。
+        利用 AngelinaReader 的 process_2_sides 参数，一次推理同时检测正反面。
+        AngelinaReader 内部实现: 对图像做 -img + 水平翻转 来检测背面。
 
         Args:
             image: BGR 格式的 OpenCV 图像
@@ -118,128 +232,91 @@ class BrailleDetector:
         Returns:
             (recto_cells, verso_cells): 正面和背面的检测结果
         """
-        # 正面检测
-        recto_cells = self.detect(image)
+        if self._recognizer is None:
+            raise RuntimeError("模型未加载")
 
-        # 背面检测：亮度反转 + 水平翻转
-        verso_image = self._prepare_verso_image(image)
-        verso_cells_raw = self.detect(verso_image)
+        import PIL.Image
 
-        # 将背面检测结果的坐标映射回原图
-        verso_cells = self._mirror_verso_results(verso_cells_raw, image.shape[1])
+        if len(image.shape) == 2:
+            pil_image = PIL.Image.fromarray(image)
+        else:
+            rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+            pil_image = PIL.Image.fromarray(rgb)
 
-        return recto_cells, verso_cells
+        result = self._recognizer.run(
+            pil_image,
+            lang="RU",
+            draw_refined=self._recognizer.DRAW_NONE,
+            find_orientation=False,
+            process_2_sides=True,  # 启用双面检测
+            align_results=True,
+            repeat_on_aligned=False,  # 双面模式不支持 repeat_on_aligned
+        )
 
-    def _prepare_verso_image(self, image: np.ndarray) -> np.ndarray:
+        if result is None:
+            return [], []
+
+        recto = self._convert_results(result, reverse=False)
+        verso = self._convert_results(result, reverse=True)
+
+        return recto, verso
+
+    def _convert_results(self, result: dict, reverse: bool = False) -> List[Dict]:
         """
-        准备背面图像：亮度反转 + 水平翻转
+        将 AngelinaReader 的输出转为我们的标准格式
 
         Args:
-            image: 原始图像
+            result: AngelinaReader run() 的返回字典
+            reverse: True 时取背面结果 (key 带 '.rev' 后缀)
 
         Returns:
-            变换后的图像
+            标准检测结果列表
         """
-        # 亮度反转
-        inverted = 255 - image
+        suff = ".rev" if reverse else ""
+        boxes_key = f"boxes{suff}"
+        labels_key = f"labels{suff}"
+        scores_key = f"scores{suff}"
 
-        # 水平翻转
-        flipped = cv2.flip(inverted, 1)
+        boxes = result.get(boxes_key, [])
+        labels = result.get(labels_key, [])
+        scores = result.get(scores_key, [])
 
-        return flipped
+        if not boxes:
+            return []
 
-    def _mirror_verso_results(self, detections: List[Dict], image_width: int) -> List[Dict]:
-        """
-        将背面检测结果的坐标镜像回原图坐标系
+        detections = []
+        for i in range(len(boxes)):
+            box = boxes[i]
+            x1, y1, x2, y2 = box[0], box[1], box[2], box[3]
+            label = labels[i] if i < len(labels) else 0
+            score = scores[i] if i < len(scores) else 0.0
 
-        Args:
-            detections: 在翻转图像上的检测结果
-            image_width: 原始图像宽度
+            cx = (x1 + x2) / 2.0
+            cy = (y1 + y2) / 2.0
 
-        Returns:
-            镜像后的检测结果
-        """
-        mirrored = []
-
-        for det in detections:
-            x1, y1, x2, y2 = det['bbox']
-            cx, cy = det['center']
-
-            # 水平镜像坐标
-            new_x1 = image_width - x2
-            new_x2 = image_width - x1
-            new_cx = image_width - cx
-
-            mirrored.append({
-                'bbox': [new_x1, y1, new_x2, y2],
-                'label': det['label'],
-                'confidence': det['confidence'],
-                'center': (new_cx, cy)
+            detections.append({
+                "bbox": [x1, y1, x2, y2],
+                "label": int(label),
+                "confidence": float(score),
+                "center": (cx, cy),
             })
 
-        return mirrored
-
-    def _preprocess(self, image: np.ndarray) -> np.ndarray:
-        """
-        图像预处理
-
-        TODO: 根据 AngelinaReader 的预处理流程实现
-
-        典型步骤：
-        1. 灰度化（如果模型需要）
-        2. 尺寸调整
-        3. 归一化
-        4. 转换为 Tensor
-
-        Args:
-            image: OpenCV BGR 图像
-
-        Returns:
-            预处理后的图像（Tensor 或 ndarray）
-        """
-        # 示例实现（需要根据实际模型调整）
-        # gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        # resized = cv2.resize(gray, (target_width, target_height))
-        # normalized = resized / 255.0
-        # tensor = torch.from_numpy(normalized).unsqueeze(0).unsqueeze(0).float()
-        # return tensor.to(self.device)
-
-        raise NotImplementedError("需要先集成 AngelinaReader 代码")
-
-    def _postprocess(self, raw_detections, original_shape) -> List[Dict]:
-        """
-        后处理检测结果
-
-        TODO: 根据 AngelinaReader 的输出格式实现
-
-        典型步骤：
-        1. NMS (Non-Maximum Suppression)
-        2. 置信度过滤
-        3. 坐标映射到原图尺寸
-        4. 计算 cell 中心
-
-        Args:
-            raw_detections: 模型原始输出
-            original_shape: 原始图像尺寸
-
-        Returns:
-            标准化的检测结果列表
-        """
-        raise NotImplementedError("需要先集成 AngelinaReader 代码")
+        return detections
 
 
-class DummyDetector(BrailleDetector):
+class DummyDetector:
     """
     用于测试的虚拟检测器
 
-    返回固定的检测结果，用于在没有真实模型时测试下游流程
+    返回固定的检测结果，用于在没有真实模型时测试下游流程。
+    不继承 BrailleDetector 以避免触发模型加载。
     """
 
     def __init__(self):
         """初始化虚拟检测器（不加载模型）"""
         self.device = "cpu"
         self.model_path = "dummy"
-        print("[DummyDetector] Using dummy detector for testing")
+        logger.info("使用模拟检测器（仅用于测试链路）")
 
     def detect(self, image: np.ndarray) -> List[Dict]:
         """
@@ -249,7 +326,6 @@ class DummyDetector(BrailleDetector):
         """
         h, w = image.shape[:2]
 
-        # 模拟3个 cell，排成一行
         cell_width = 20
         cell_height = 30
         spacing = 10
@@ -267,52 +343,143 @@ class DummyDetector(BrailleDetector):
             y2 = y_center + cell_height // 2
 
             results.append({
-                'bbox': [x1, y1, x2, y2],
-                'label': i * 10,  # 模拟不同的 cell 类型
-                'confidence': 0.95 - i * 0.05,
-                'center': (x_center, y_center)
+                "bbox": [x1, y1, x2, y2],
+                "label": i * 10,
+                "confidence": 0.95 - i * 0.05,
+                "center": (x_center, y_center),
             })
 
         return results
 
+    def detect_double_sided(self, image: np.ndarray) -> Tuple[List[Dict], List[Dict]]:
+        """双面检测：正面正常检测，背面翻转后检测"""
+        recto = self.detect(image)
 
-# TODO: 下载预训练权重的辅助函数
-def download_pretrained_weights(output_dir: Optional[str] = None) -> str:
+        # 模拟背面
+        inverted = 255 - image
+        flipped = cv2.flip(inverted, 1)
+        verso_raw = self.detect(flipped)
+
+        # 镜像坐标
+        w = image.shape[1]
+        verso = []
+        for det in verso_raw:
+            x1, y1, x2, y2 = det["bbox"]
+            cx, cy = det["center"]
+            verso.append({
+                "bbox": [w - x2, y1, w - x1, y2],
+                "label": det["label"],
+                "confidence": det["confidence"],
+                "center": (w - cx, cy),
+            })
+
+        return recto, verso
+
+
+def check_model_status() -> dict:
     """
-    下载 AngelinaReader 的预训练权重
-
-    Args:
-        output_dir: 输出目录，默认为 external/AngelinaReader/weights/
+    检查 AngelinaReader 模型的安装状态
 
     Returns:
-        下载的权重文件路径
+        状态字典，包含各项检查结果
     """
-    # TODO: 实现权重下载逻辑
-    # 需要从 AngelinaReader 的文档中找到权重 URL
+    status = {
+        "angelina_cloned": ANGELINA_ROOT.exists(),
+        "params_file": (ANGELINA_ROOT / "weights" / "param.txt").exists(),
+        "weights_file": (ANGELINA_ROOT / "weights" / "model.t7").exists(),
+        "weights_valid": False,
+        "torch_available": False,
+        "ovotools_available": False,
+        "ready": False,
+    }
 
-    raise NotImplementedError("需要确认预训练权重的 URL")
+    # 检查权重文件有效性
+    weights_path = ANGELINA_ROOT / "weights" / "model.t7"
+    if weights_path.exists():
+        status["weights_valid"] = weights_path.stat().st_size > 10000
+        status["weights_size_mb"] = weights_path.stat().st_size / (1024 * 1024)
+
+    # 检查 PyTorch
+    try:
+        import torch
+        status["torch_available"] = True
+        status["torch_version"] = torch.__version__
+        status["cuda_available"] = torch.cuda.is_available()
+    except ImportError:
+        pass
+
+    # 检查 OvoTools
+    try:
+        _setup_angelina_path()
+        from ovotools.params import AttrDict
+        status["ovotools_available"] = True
+    except ImportError:
+        pass
+
+    status["ready"] = all([
+        status["angelina_cloned"],
+        status["params_file"],
+        status["weights_valid"],
+        status["torch_available"],
+        status["ovotools_available"],
+    ])
+
+    return status
 
 
 if __name__ == "__main__":
-    # 快速测试
-    print("Testing BrailleDetector interface...")
+    print("=== AngelinaReader 集成状态检查 ===\n")
 
-    # 使用虚拟检测器
+    status = check_model_status()
+
+    checks = [
+        ("AngelinaReader 已克隆", status["angelina_cloned"]),
+        ("param.txt 存在", status["params_file"]),
+        ("model.t7 存在", status["weights_file"]),
+        ("model.t7 有效", status["weights_valid"]),
+        ("PyTorch 可用", status["torch_available"]),
+        ("OvoTools 可用", status["ovotools_available"]),
+    ]
+
+    for name, ok in checks:
+        icon = "OK" if ok else "MISSING"
+        print(f"  [{icon:>7}] {name}")
+
+    if status.get("torch_version"):
+        print(f"\n  PyTorch: {status['torch_version']}")
+    if status.get("cuda_available"):
+        print(f"  CUDA: {'可用' if status['cuda_available'] else '不可用'}")
+    if status.get("weights_size_mb"):
+        print(f"  模型大小: {status['weights_size_mb']:.1f} MB")
+
+    print(f"\n  总体状态: {'就绪' if status['ready'] else '未就绪'}")
+
+    if not status["ready"]:
+        print("\n--- 缺少项修复指南 ---")
+        if not status["angelina_cloned"]:
+            print("  1. 克隆仓库:")
+            print("     git clone --recursive https://github.com/IlyaOvodov/AngelinaReader.git external/AngelinaReader")
+        if not status["weights_valid"]:
+            print("  2. 下载模型权重到 external/AngelinaReader/weights/model.t7")
+            print("     (原始链接已失效，需从其他途径获取)")
+        if not status["torch_available"]:
+            print("  3. 安装 PyTorch:")
+            print("     pip install torch torchvision")
+        if not status["ovotools_available"]:
+            print("  4. 安装 OvoTools:")
+            print("     pip install -e git+https://github.com/IlyaOvodov/OvoTools.git@asi#egg=OvoTools")
+
+    # 测试 DummyDetector
+    print("\n=== DummyDetector 测试 ===\n")
     detector = DummyDetector()
+    test_image = np.ones((600, 800, 3), dtype=np.uint8) * 200
 
-    # 创建测试图像
-    test_image = np.ones((600, 800, 3), dtype=np.uint8) * 255
-
-    # 测试单面检测
     results = detector.detect(test_image)
-    print(f"Detected {len(results)} cells:")
+    print(f"检测到 {len(results)} 个 cell:")
     for i, det in enumerate(results):
         print(f"  Cell {i}: bbox={det['bbox']}, label={det['label']}, conf={det['confidence']:.2f}")
 
-    # 测试双面检测
     recto, verso = detector.detect_double_sided(test_image)
-    print(f"\nDouble-sided detection:")
-    print(f"  Recto: {len(recto)} cells")
-    print(f"  Verso: {len(verso)} cells")
+    print(f"\n双面检测: 正面 {len(recto)} 个, 背面 {len(verso)} 个")
 
-    print("\n✓ Interface test passed!")
+    print("\nDummyDetector 测试通过!")
