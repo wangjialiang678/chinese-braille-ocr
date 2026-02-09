@@ -17,6 +17,13 @@ jupyter>=1.0.0
 matplotlib>=3.7.0
 ipywidgets>=8.0.0
 
+# YOLOv8 detection backend
+ultralytics>=8.0.0
+
+# mT5 translation backend
+transformers>=4.30.0
+sentencepiece>=0.1.99
+
 # Utilities
 tqdm>=4.65.0
 click>=8.1.0

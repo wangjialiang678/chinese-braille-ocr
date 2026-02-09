@@ -21,6 +21,13 @@ setup(
     extras_require={
         "liblouis": ["louis>=3.28.0"],
         "notebook": ["jupyter", "matplotlib", "ipywidgets"],
+        "yolo": ["ultralytics>=8.0.0"],
+        "mt5": ["transformers>=4.30.0", "sentencepiece>=0.1.99"],
+        "all": [
+            "ultralytics>=8.0.0",
+            "transformers>=4.30.0",
+            "sentencepiece>=0.1.99",
+        ],
     },
     entry_points={
         "console_scripts": [

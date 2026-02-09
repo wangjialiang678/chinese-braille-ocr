@@ -32,3 +32,16 @@ __all__ = [
     "print_image_info",
     "get_image_stats",
 ]
+
+# 可选后端（缺依赖时静默跳过）
+try:
+    from .yolo_detector import YOLOBrailleDetector
+    __all__.append("YOLOBrailleDetector")
+except ImportError:
+    pass
+
+try:
+    from .mt5_translator import MT5BrailleTranslator
+    __all__.append("MT5BrailleTranslator")
+except ImportError:
+    pass

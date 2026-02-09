@@ -24,7 +24,11 @@ def main():
     parser = argparse.ArgumentParser(description="中文盲文 OCR 识别工具")
     parser.add_argument("input", help="输入图片路径")
     parser.add_argument("--output", "-o", help="输出文本文件路径")
-    parser.add_argument("--model", help="模型权重路径")
+    parser.add_argument("--model", help="模型权重路径（仅 angelina 后端）")
+    parser.add_argument("--backend", choices=["auto", "yolo", "angelina", "dummy"],
+                        default="auto", help="检测后端 (默认: auto)")
+    parser.add_argument("--translator", choices=["auto", "mt5", "rule"],
+                        default="auto", help="翻译后端 (默认: auto)")
     parser.add_argument("--no-double-sided", action="store_true",
                         help="禁用双面盲文分离")
     parser.add_argument("--save-steps", action="store_true",
@@ -52,6 +56,8 @@ def main():
     # 初始化流水线
     pipeline = BrailleOCRPipeline(
         model_path=args.model,
+        backend=args.backend,
+        translator=args.translator,
         use_double_sided=not args.no_double_sided,
     )
 
